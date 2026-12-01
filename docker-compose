@@ -1,0 +1,18 @@
+services:
+  mongo:
+    image: mongo:7
+    container_name: omnistore-mongo
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+      # O script fica visível dentro do container (somente leitura)
+      - ./script_completo.js:/scripts/script_completo.js:ro
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  mongo_data:
