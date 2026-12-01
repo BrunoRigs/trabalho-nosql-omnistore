@@ -1,0 +1,346 @@
+# Respostas — OmniStore (MongoDB)
+
+Os comandos completos, na ordem de execução, estão em `script_completo.js`. Nas questões abaixo, `idNotebook`, `idU2`, `idU3` e `idP4` são variáveis criadas no script (Q2) com o `_id` do notebook, dos usuários Bruno e Carla e do pedido cancelado.
+
+---
+
+## Questão 1 — Banco, coleções e modelagem
+
+```js
+use omnistore_db
+```
+
+No script isso vira `db = db.getSiblingDB("omnistore_db")`, porque `use` não funciona com `--file`. O MongoDB cria o banco quando a primeira coleção é criada.
+
+```js
+db.createCollection("produtos", {
+  validator: {
+    $jsonSchema: {
+      bsonType: "object",
+      required: ["nome", "categoria", "preco", "estoque"],
+      properties: {
+        nome: { bsonType: "string" },
+        categoria: { bsonType: "string" },
+        preco: { bsonType: "number", minimum: 0 },
+        estoque: { bsonType: "number", minimum: 0 },
+        tags: { bsonType: "array", items: { bsonType: "string" } },
+        avaliacoes: {
+          bsonType: "array",
+          items: {
+            bsonType: "object",
+            required: ["usuario_id", "nota"],
+            properties: { nota: { bsonType: "number", minimum: 1, maximum: 5 } }
+          }
+        }
+      }
+    }
+  }
+});
+
+db.createCollection("usuarios", {
+  validator: {
+    $jsonSchema: {
+      bsonType: "object",
+      required: ["nome", "email", "enderecos"],
+      properties: {
+        nome: { bsonType: "string" },
+        email: { bsonType: "string" },
+        enderecos: { bsonType: "array", minItems: 1 }
+      }
+    }
+  }
+});
+
+db.createCollection("pedidos", {
+  validator: {
+    $jsonSchema: {
+      bsonType: "object",
+      required: ["usuario_id", "data_pedido", "status", "itens", "valor_total"],
+      properties: {
+        status: { enum: ["pago", "enviado", "entregue", "cancelado"] },
+        itens: {
+          bsonType: "array",
+          minItems: 1,
+          items: {
+            bsonType: "object",
+            required: ["produto_id", "quantidade", "preco_unitario"]
+          }
+        },
+        valor_total: { bsonType: "number", minimum: 0 }
+      }
+    }
+  }
+});
+
+db.produtos.createIndex({ categoria: 1 });
+db.produtos.createIndex({ tags: 1 });
+db.usuarios.createIndex({ email: 1 }, { unique: true });
+db.pedidos.createIndex({ usuario_id: 1, data_pedido: -1 });
+```
+
+Só os campos comuns a todos os produtos (`nome`, `categoria`, `preco`, `estoque`) são obrigatórios. O campo `especificacoes` fica livre, para cada categoria ter os atributos que precisar.
+
+**Embutido**
+
+| Dado | Por que embutir |
+|---|---|
+| `produtos.especificacoes` | Os atributos mudam por categoria e são sempre lidos junto com o produto. Um único documento devolve o produto completo, sem joins. |
+| `produtos.avaliacoes` | São exibidas na página do produto e o volume por produto é moderado. Uma única leitura traz tudo. |
+| `produtos.tags` | Array simples, que pode ser indexado com índice multikey. |
+| `usuarios.enderecos` | São poucos por usuário, pertencem só a ele e são lidos junto com o perfil. |
+| `pedidos.itens` | É o histórico da compra: guarda nome e preço da época, mesmo que o produto mude depois. Um pedido é sempre lido por inteiro. |
+| `pedidos.endereco_entrega` | É uma cópia do endereço usado, para o pedido antigo não mudar se o usuário alterar o cadastro. |
+
+**Referência**
+
+| Relação | Por que referenciar |
+|---|---|
+| `pedidos.usuario_id` → `usuarios._id` | O usuário tem ciclo de vida próprio e pode ter um número ilimitado de pedidos. Embutir os pedidos faria o documento do usuário crescer sem controle. |
+| `pedidos.itens[].produto_id` → `produtos._id` | A relação é N:N e o produto muda (preço, estoque) independentemente do pedido. Duplicar o produto inteiro em cada pedido deixaria dados desatualizados. Guardam-se só o id e um snapshot de nome e preço. |
+| `produtos.avaliacoes[].usuario_id` → `usuarios._id` | Identifica o autor sem duplicar o perfil. O nome é copiado (`usuario_nome`) para a listagem não precisar de lookup, ao custo de poder ficar desatualizado. |
+
+**Limite do embutido:** um documento no MongoDB tem no máximo 16 MB. Se um produto acumulasse milhares de avaliações, elas deveriam sair para uma coleção própria.
+
+---
+
+## Questão 2 — Massa de dados
+
+Os comandos completos (`insertMany` das três coleções) estão na seção Q2 do `script_completo.js`.
+
+| Produto | Categoria | Preço | Campos específicos |
+|---|---|---|---|
+| Notebook Gamer Vortex X | Eletrônicos | 5499,90 | `memoria_ram`, `processador`, `armazenamento` (sub-documento) |
+| Smartphone Orbit S5 5G | Eletrônicos | 2899,00 | `camera_mp`, `bateria_mah`, `conectividade` (array) |
+| Camiseta Algodão Orgânico | Vestuário | 79,90 | `tamanhos` (array), `cor`, `material` |
+| Jaqueta Corta-Vento Impermeável | Vestuário | 249,90 | `tamanhos` (array), `impermeavel` |
+| Dom Casmurro | Livros | 39,90 | `autor`, `idioma`, `paginas` |
+| Designing Data-Intensive Applications | Livros | 189,90 | `autor`, `idioma`, `paginas` |
+
+Todos têm `tags` (array) e `avaliacoes` (array de sub-documentos). Foram inseridos 4 usuários (dois deles com 2 endereços) e 4 pedidos, nos status `entregue`, `enviado`, `pago` e `cancelado`.
+
+---
+
+## Questão 3 — Produtos de uma categoria, sem `_id`
+
+```js
+db.produtos.find(
+  { categoria: "Eletrônicos" },
+  { nome: 1, preco: 1, _id: 0 }
+)
+```
+
+O segundo argumento é a projeção. O `_id` vem por padrão, por isso é preciso pedir `_id: 0` explicitamente. A consulta retorna o Notebook Gamer Vortex X e o Smartphone Orbit S5 5G, só com nome e preço.
+
+---
+
+## Questão 4 — Filtro em atributo de sub-documento
+
+```js
+db.produtos.find(
+  { categoria: "Eletrônicos", "especificacoes.memoria_ram": "16GB" },
+  { nome: 1, "especificacoes.memoria_ram": 1, _id: 0 }
+)
+
+db.produtos.find(
+  { categoria: "Livros", "especificacoes.idioma": "Português" },
+  { nome: 1, "especificacoes.autor": 1, "especificacoes.idioma": 1, _id: 0 }
+)
+
+db.produtos.find(
+  { "especificacoes.armazenamento.tipo": "SSD NVMe" },
+  { nome: 1, "especificacoes.armazenamento": 1, _id: 0 }
+)
+```
+
+A notação de ponto acessa campos internos, em qualquer nível de aninhamento. As três consultas retornam, respectivamente, o notebook (16GB de RAM), o Dom Casmurro (único livro em português) e o notebook de novo (único com SSD NVMe; o smartphone usa UFS 3.1). Produtos que não têm o campo simplesmente não casam com o filtro, sem erro.
+
+---
+
+## Questão 5 — Tag e faixa de preço
+
+```js
+db.produtos.find(
+  { $and: [ { tags: "promocao" }, { preco: { $lt: 3000 } } ] },
+  { nome: 1, preco: 1, tags: 1, _id: 0 }
+)
+
+db.produtos.find(
+  { tags: { $in: ["inverno", "gamer"] }, preco: { $lte: 6000 } },
+  { nome: 1, preco: 1, tags: 1, _id: 0 }
+)
+```
+
+`tags: "promocao"` casa quando qualquer elemento do array é igual ao valor. A primeira consulta retorna o smartphone, a camiseta e o Dom Casmurro; o notebook também tem a tag, mas custa mais de 3000 e fica de fora. A segunda usa `$in` com `$lte` e retorna o notebook (tag `gamer`) e a jaqueta (tag `inverno`).
+
+---
+
+## Questão 6 — Agregação por categoria
+
+```js
+db.produtos.aggregate([
+  {
+    $group: {
+      _id: "$categoria",
+      quantidade_produtos: { $sum: 1 },
+      preco_medio: { $avg: "$preco" },
+      valor_total_estoque: { $sum: { $multiply: ["$preco", "$estoque"] } }
+    }
+  },
+  {
+    $project: {
+      _id: 0,
+      categoria: "$_id",
+      quantidade_produtos: 1,
+      preco_medio: { $round: ["$preco_medio", 2] },
+      valor_total_estoque: { $round: ["$valor_total_estoque", 2] }
+    }
+  },
+  { $sort: { valor_total_estoque: -1 } }
+])
+```
+
+O `$group` agrupa por categoria, conta os produtos, calcula o preço médio e soma `preço × estoque`. O `$project` renomeia o `_id` para `categoria` e arredonda os valores. O `$sort` ordena do maior para o menor valor em estoque.
+
+| Categoria | Produtos | Preço médio | Valor em estoque |
+|---|---|---|---|
+| Eletrônicos | 2 | 4199,45 | 198458,50 |
+| Vestuário | 2 | 164,90 | 30974,00 |
+| Livros | 2 | 114,90 | 11434,50 |
+
+---
+
+## Questão 7 — Atualização com `$set` e `$push`
+
+```js
+db.produtos.findOne(
+  { _id: idNotebook },
+  { nome: 1, preco: 1, desconto_percentual: 1, avaliacoes: 1, _id: 0 }
+)
+
+db.produtos.updateOne(
+  { _id: idNotebook },
+  {
+    $set: {
+      preco: 4949.91,
+      desconto_percentual: 10
+    },
+    $push: {
+      avaliacoes: {
+        usuario_id: idU3, usuario_nome: "Carla Mendes", nota: 4,
+        comentario: "Ótimo desempenho, só esquenta um pouco.", data: new Date()
+      }
+    }
+  }
+)
+
+db.produtos.findOne(
+  { _id: idNotebook },
+  { nome: 1, preco: 1, desconto_percentual: 1, avaliacoes: 1, _id: 0 }
+)
+```
+
+Uma única operação faz as três mudanças no notebook: (a) `$set` altera o preço de 5499,90 para 4949,91; (b) o mesmo `$set` cria `desconto_percentual: 10`, campo que não existia, sem nenhuma migração; (c) `$push` acrescenta uma avaliação ao final do array. A atualização de um documento é atômica. Antes, o notebook tinha 2 avaliações e não tinha o campo de desconto; depois, tem 3 avaliações e o desconto.
+
+---
+
+## Questão 8 — `$pull` e `deleteOne`
+
+```js
+db.produtos.findOne({ _id: idNotebook }, { nome: 1, avaliacoes: 1, _id: 0 })
+
+db.produtos.updateOne(
+  { _id: idNotebook },
+  { $pull: { avaliacoes: { usuario_id: idU2 } } }
+)
+
+db.produtos.findOne({ _id: idNotebook }, { nome: 1, avaliacoes: 1, _id: 0 })
+
+db.pedidos.find({ status: "cancelado" }, { status: 1, valor_total: 1 })
+db.pedidos.countDocuments()
+
+db.pedidos.deleteOne({ _id: idP4, status: "cancelado" })
+
+db.pedidos.find({ status: "cancelado" })
+db.pedidos.countDocuments()
+```
+
+O `$pull` remove do array todos os elementos que casam com a condição. Aqui sai a avaliação de spam do usuário Bruno, e o array passa de 3 para 2 avaliações. O `deleteOne` remove fisicamente o pedido cancelado, e o total de pedidos passa de 4 para 3. Repetir a busca por pedidos cancelados depois da remoção retorna vazio. Em produção, o mais comum seria manter o pedido cancelado e só marcar o status, por causa de auditoria e obrigações fiscais.
+
+---
+
+## Questão 9 — Categoria inédita na mesma coleção
+
+```js
+db.produtos.distinct("categoria")
+
+db.produtos.insertOne({
+  sku: "ALI-GR-007", nome: "Granola Artesanal sem Açúcar 500g", categoria: "Alimentos",
+  marca: "Campo Verde", preco: 24.90, estoque: 80,
+  data_validade: new Date("2027-06-30T00:00:00Z"),
+  tabela_nutricional: {
+    porcao: "40g", calorias_kcal: 160, carboidratos_g: 24, proteinas_g: 5,
+    gorduras_totais_g: 5, fibras_g: 4, sodio_mg: 10
+  },
+  alergenicos: ["castanhas", "aveia (pode conter glúten)"],
+  tags: ["saudavel", "sem-acucar", "vegano"],
+  avaliacoes: []
+})
+
+db.produtos.distinct("categoria")
+```
+
+O produto entrou com `data_validade` e `tabela_nutricional`, campos que nenhum outro produto tem, e nenhuma coleção, índice ou documento anterior precisou ser alterado. A lista de categorias passou a incluir "Alimentos".
+
+Dois testes mostram os riscos e a mitigação:
+
+```js
+db.produtos.insertOne({ nome: "Produto inconsistente", categoria: "Alimentos", preco: "barato", estoque: 10 })
+
+db.produtos.insertOne({
+  nome: "Notebook com campo digitado errado", categoria: "Eletrônicos",
+  preco: 3000, estoque: 1,
+  especificacoes: { memoriaRam: "16GB" }
+})
+
+db.produtos.find(
+  { categoria: "Eletrônicos", "especificacoes.memoria_ram": "16GB" },
+  { nome: 1, _id: 0 }
+)
+
+db.produtos.deleteOne({ nome: "Notebook com campo digitado errado" })
+```
+
+O primeiro insert é rejeitado com `Document failed validation`, porque o validador exige `preco` numérico. O segundo é aceito sem erro, já que `especificacoes` é livre, mas a busca por `memoria_ram` não encontra o documento (o campo foi digitado `memoriaRam`).
+
+**Vantagens**
+
+- Uma categoria nova entra sem migração, sem alterar tabela e sem parar o sistema.
+- Não há colunas nulas para atributos que não se aplicam. Em um banco relacional seria preciso dezenas de colunas esparsas, uma tabela por categoria ou um modelo chave-valor genérico, todos com joins ou consultas mais complexas.
+- Tudo fica em uma coleção, então listagens e agregações cruzam todas as categorias, como na Q6.
+- O produto é lido completo em uma única operação.
+
+**Riscos**
+
+- Inconsistência silenciosa: nomes de campo divergentes (`memoriaRam` vs. `memoria_ram`) ou tipos diferentes passam sem erro e fazem o dado sumir das buscas ou quebrar ordenações e agregações.
+- O esquema real passa a viver no código da aplicação. Documentos antigos e novos convivem, e cada versão do sistema precisa saber lidar com todas as formas.
+- Consulta em campo que não existe retorna vazio em vez de erro, o que esconde bugs.
+- Atributos específicos por categoria dificultam índices e relatórios, porque os campos são opcionais.
+- Arrays embutidos sem limite (como avaliações) podem se aproximar dos 16 MB por documento.
+
+**Mitigações:** validação com `$jsonSchema` (já aplicada aos campos comuns, e que pode ganhar regras por categoria), padrão de nomes de campo, um campo de versão do esquema nos documentos, validação também na aplicação (por exemplo com um ODM) e índices parciais ou wildcard para atributos específicos.
+
+---
+
+## Questão 10 — Adequação do MongoDB e alternativas
+
+**Por que o MongoDB é adequado ao catálogo da OmniStore**
+
+O catálogo é heterogêneo: cada categoria tem atributos diferentes, e novas categorias aparecem com o tempo. O modelo de documentos guarda isso naturalmente, em uma única coleção, com sub-documentos e arrays nativos, sem esquema rígido. Os atributos aninhados podem ser consultados pela notação de ponto e indexados, e arrays de tags ganham índice multikey. O produto, com especificações e avaliações, é lido em uma única operação, porque o documento é armazenado de forma contígua. Para volume maior, o MongoDB oferece replica sets (disponibilidade) e sharding (escala horizontal), e o framework de agregação cobre relatórios como o da Q6.
+
+**Funcionalidade mais eficiente em Neo4j: recomendação "quem comprou X também comprou Y"**
+
+Esse tipo de consulta percorre relações em vários saltos: cliente → pedido → produto → outros pedidos → outros produtos. No MongoDB, isso exige encadeamento de `$lookup` ou `$graphLookup`, e cada salto é uma busca por índice, com custo que cresce com o tamanho das coleções. No Neo4j, graças à *index-free adjacency*, cada nó guarda ponteiros diretos para os seus relacionamentos. O custo da travessia depende só do trecho do grafo visitado, e não do volume total de dados, e a consulta em Cypher fica curta e legível.
+
+**Funcionalidade mais eficiente em Cassandra: registro massivo de eventos de navegação (cliques e visualizações de produtos)**
+
+São escritas em altíssimo volume, consultadas quase sempre por chave de partição e intervalo de tempo (por exemplo, os eventos de um usuário em um período). O Cassandra grava de forma sequencial (commit log e memtable, depois SSTables), sem leitura prévia, e não tem nó primário: qualquer nó aceita escritas, e a capacidade cresce de forma linear ao acrescentar nós. Ele também tem TTL nativo para expirar eventos antigos. No MongoDB, as escritas de cada shard passam por um único primário, e o modelo de documentos mais flexível não traria vantagem para esse padrão de acesso fixo.
